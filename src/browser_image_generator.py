@@ -710,6 +710,20 @@ def _render_via_playwright(
     return artifacts
 
 
+def _copy_to_clipboard_best_effort(text: str) -> bool:
+    """Copy prompt text to the Windows clipboard via clip.exe when available under WSL2."""
+    if not text:
+        return False
+    for cmd in (["clip.exe"], ["xclip", "-selection", "clipboard"]):
+        try:
+            proc = subprocess.run(cmd, input=text, text=True, timeout=3, check=False)
+            if proc.returncode == 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _render_via_wsl_windows_browser(
     plan: TimelineVisualPlan,
     prompt_specs: list[TimelinePromptSpec],
@@ -728,9 +742,14 @@ def _render_via_wsl_windows_browser(
             "(run: sudo playwright install-deps chromium), and no Windows Chrome/Edge fallback was found."
         )
 
-    prof_dir = output_dir / "_win_browser_profile"
-    prof_dir.mkdir(parents=True, exist_ok=True)
-    win_prof = _to_win_path(prof_dir)
+    # IMPORTANT: Keep preview and headless capture profiles separate so an open preview window
+    # does not intercept or lock --headless=new --screenshot invocations via Chrome's profile lock.
+    preview_prof_dir = output_dir / "_win_preview_profile"
+    capture_prof_dir = output_dir / "_win_capture_profile"
+    preview_prof_dir.mkdir(parents=True, exist_ok=True)
+    capture_prof_dir.mkdir(parents=True, exist_ok=True)
+    win_preview_prof = _to_win_path(preview_prof_dir)
+    win_capture_prof = _to_win_path(capture_prof_dir)
 
     # Launch the visible test browser window on the Windows desktop showing the studio & prompt(s).
     if not headless:
@@ -741,7 +760,7 @@ def _render_via_wsl_windows_browser(
                     win_browser,
                     f"--app=file:///{win_studio}",
                     "--window-size=1420,940",
-                    f"--user-data-dir={win_prof}",
+                    f"--user-data-dir={win_preview_prof}",
                     "--no-first-run",
                     "--no-default-browser-check",
                 ],
@@ -749,7 +768,7 @@ def _render_via_wsl_windows_browser(
                 stderr=subprocess.DEVNULL,
             )
             if preview_seconds > 0:
-                time.sleep(min(preview_seconds, 2.0))
+                time.sleep(min(preview_seconds, 1.5))
         except Exception as exc:
             logger.warning("Could not open visible Windows Chrome window: %s", exc)
 
@@ -776,17 +795,20 @@ def _render_via_wsl_windows_browser(
                 "--disable-gpu",
                 "--force-device-scale-factor=2",
                 f"--window-size=1320,{cap_height}",
-                f"--user-data-dir={win_prof}",
+                f"--user-data-dir={win_capture_prof}",
+                "--no-first-run",
+                "--no-default-browser-check",
                 f"--screenshot={win_png}",
                 f"file:///{win_html}",
             ],
             capture_output=True,
             text=True,
-            timeout=45,
+            timeout=60,
         )
         capture_html_path.unlink(missing_ok=True)
         if proc.returncode != 0 or not png_path.exists():
-            raise RuntimeError(f"Browser capture failed for {visual.visual_id}: {proc.stderr}")
+            detail = (proc.stderr or proc.stdout or "").strip() or f"exit code {proc.returncode}"
+            raise RuntimeError(f"Browser capture failed for {visual.visual_id}: {detail}")
 
         _crop_canvas_whitespace(png_path, expected_width=1320)
         w, h = _measure_png_dimensions(png_path)
@@ -853,6 +875,10 @@ def _launch_external_generator_browser(
             page.goto(external_url, wait_until="domcontentloaded", timeout=45000)
 
             primary_prompt = prompt_specs[0].prompt_text
+            if "chatgpt.com" in external_url.casefold() and not primary_prompt.casefold().startswith("create an image"):
+                primary_prompt = f"Create an image: {primary_prompt}"
+            _copy_to_clipboard_best_effort(primary_prompt)
+
             # Inject prompt cleanly into visible prompt box when available, and also write companion prompt file.
             prompt_note_path = downloads_dir / "generated_prompts.txt"
             prompt_note_path.write_text(
@@ -864,9 +890,10 @@ def _launch_external_generator_browser(
                 page.wait_for_timeout(1500)
                 filled = False
                 for selector in (
+                    "#prompt-textarea",
+                    "div#prompt-textarea[contenteditable='true']",
                     "textarea[placeholder]",
                     "div[contenteditable='true'][role='textbox']",
-                    "#prompt-textarea",
                     "textarea",
                 ):
                     loc = page.locator(selector).first
@@ -882,8 +909,8 @@ def _launch_external_generator_browser(
                     )
                 else:
                     _log(
-                        "Test browser opened. Paste the dynamic prompt shown in VeriDoc AI, generate your image(s), "
-                        "and download the PNG file(s) from the browser."
+                        "Test browser opened (prompt copied to clipboard). Paste the prompt, generate your image(s), "
+                        "and download the PNG file(s)."
                     )
             except Exception as fill_exc:
                 logger.info("Prompt auto-fill skipped on external site: %s", fill_exc)
@@ -919,9 +946,13 @@ def _launch_external_generator_browser(
                 )
         return collected
     except Exception as exc:
-        # In WSL2 without libasound2t64, still open Windows Chrome cleanly to external_url.
+        # In WSL2 without libasound2t64, still copy prompt and open Windows Chrome cleanly to external_url.
         win_browser = _find_windows_browser()
         if win_browser and "libasound" in str(exc):
+            primary_prompt = prompt_specs[0].prompt_text
+            if "chatgpt.com" in external_url.casefold():
+                primary_prompt = f"Create an image: {primary_prompt}"
+            _copy_to_clipboard_best_effort(primary_prompt)
             win_prof = _to_win_path(profile_dir)
             subprocess.Popen(
                 [win_browser, "--new-window", external_url, f"--user-data-dir={win_prof}"],
@@ -929,9 +960,9 @@ def _launch_external_generator_browser(
                 stderr=subprocess.DEVNULL,
             )
             raise RuntimeError(
-                "Opened external AI URL in Windows Chrome, but Playwright automation needs "
-                "'libasound2t64' inside WSL (run: sudo playwright install-deps chromium). "
-                "You can download the image from the open Chrome window and upload it below into the .docx."
+                "Opened ChatGPT / external generator in Windows Chrome with the dynamic prompt copied to your clipboard. "
+                "(For hands-free Playwright auto-paste inside WSL, run: sudo playwright install-deps chromium.) "
+                "Generate and download the image in Chrome, then upload it in 'Timeline Visuals (.docx Embedder)' to paste right before the table."
             ) from exc
         raise
 
