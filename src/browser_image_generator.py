@@ -619,8 +619,8 @@ def _find_windows_browser() -> str | None:
 
 
 def _to_win_path(path: Path) -> str:
-    """Convert a WSL path to a Windows NTFS path via wslpath."""
-    return subprocess.check_output(["wslpath", "-w", str(path)], text=True).strip()
+    """Convert a WSL path to a resolved absolute Windows NTFS path via wslpath."""
+    return subprocess.check_output(["wslpath", "-w", str(path.resolve())], text=True).strip()
 
 
 def _ensure_display_env() -> dict[str, str] | None:
@@ -981,7 +981,7 @@ def generate_timeline_images_in_browser(
     if not plan.items or not plan.visuals or not prompt_specs:
         return []
 
-    target_dir = Path(output_dir) if output_dir else Path("outputs") / "timeline_visuals" / "latest"
+    target_dir = (Path(output_dir) if output_dir else Path("outputs") / "timeline_visuals" / "latest").resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     # Clean previous PNGs from same run directory so stale images never linger.
     for old in target_dir.glob("*.png"):
@@ -992,7 +992,7 @@ def generate_timeline_images_in_browser(
 
     if chosen_backend == "external_browser":
         target_url = (external_url or CONFIG.external_image_gen_url).strip()
-        profile_path = Path(CONFIG.browser_profile_dir)
+        profile_path = Path(CONFIG.browser_profile_dir).resolve()
         external_artifacts = _launch_external_generator_browser(
             prompt_specs=prompt_specs,
             external_url=target_url,

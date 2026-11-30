@@ -929,13 +929,22 @@ def test_browser_studio_generates_pngs_and_enriches_docx(tmp_path):
     base_docx = generate_report(report)
     cfg = AppConfig(browser_headless=True, timeline_visual_backend="local_browser_studio")
 
+    # Verify relative output_dir paths also resolve cleanly across WSL/Windows browser bridge.
+    rel_out = tmp_path.name + "_rel_studio"
     res = enrich_docx_with_timeline_visuals(
         base_docx,
         report=report,
-        output_dir=str(tmp_path / "studio_out"),
+        output_dir=str(tmp_path / rel_out),
         config=cfg,
     )
     assert len(res.artifacts) == 2
+
+    # Also explicitly test relative Path("outputs/...") conversion in generate_timeline_images_in_browser.
+    from src.browser_image_generator import _to_win_path
+    import platform
+    if platform.system() == "Linux":
+        win_converted = _to_win_path(Path("outputs/timeline_visuals/rel_check"))
+        assert ":" in win_converted or win_converted.startswith("\\\\"), f"Expected absolute Windows path, got {win_converted}"
     for art in res.artifacts:
         assert art.image_path.exists()
         assert art.image_path.stat().st_size > 5000

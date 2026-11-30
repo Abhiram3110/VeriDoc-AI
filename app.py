@@ -178,7 +178,7 @@ def _run_timeline_visual_enrichment(
 ) -> None:
     """Plan, open test browser to render visual(s), and paste them into state word_bytes."""
     stem = Path(state_dict["filename"]).stem.replace(" ", "_")
-    out_dir = Path("outputs") / "timeline_visuals" / stem
+    out_dir = Path(__file__).resolve().parent / "outputs" / "timeline_visuals" / stem
     try:
         vis_result = enrich_docx_with_timeline_visuals(
             state_dict["word_bytes"],
@@ -442,7 +442,7 @@ if "analysis" in st.session_state:
                 )
                 if uploaded_imgs and st.button("Paste Uploaded Image(s) Right Before Table"):
                     stem = Path(state["filename"]).stem.replace(" ", "_")
-                    upload_dir = Path("outputs") / "timeline_visuals" / stem
+                    upload_dir = Path(__file__).resolve().parent / "outputs" / "timeline_visuals" / stem
                     upload_dir.mkdir(parents=True, exist_ok=True)
                     custom_artifacts = []
                     for idx, uf in enumerate(uploaded_imgs, start=1):
