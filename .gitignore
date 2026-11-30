@@ -15,3 +15,5 @@ dist/
 models/
 uploads/
 outputs/
+.cache/
+.pytest_cache/

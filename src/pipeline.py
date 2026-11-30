@@ -15,10 +15,16 @@ from src.llm_service import (
     consolidate_report,
     extract_information,
 )
+from src.browser_image_generator import (
+    TimelineImageArtifact,
+    generate_timeline_images_in_browser,
+)
 from src.pdf_processor import extract_pdf
-from src.report_generator import generate_report
+from src.report_generator import generate_report, insert_timeline_images_into_docx
 from src.schemas import ProjectReport
 from src.text_cleaner import clean_pages_with_stats
+from src.timeline_prompt_builder import TimelinePromptSpec, build_timeline_prompts
+from src.timeline_visual_planner import TimelineVisualPlan, plan_timeline_visuals
 from src.validator import (
     deduplicate_report,
     recover_missing_schedule_rows,
@@ -38,6 +44,16 @@ _REPORT_SECTIONS = (
 
 
 @dataclass
+class TimelineVisualResult:
+    """Outputs of dynamic prompt generation, test-browser rendering, and .docx embedding."""
+
+    plan: TimelineVisualPlan
+    prompts: list[TimelinePromptSpec]
+    artifacts: list[TimelineImageArtifact]
+    word_file: BytesIO
+
+
+@dataclass
 class PipelineResult:
     """Full output of the document analysis pipeline including diagnostics and stats."""
 
@@ -48,12 +64,71 @@ class PipelineResult:
     filtered_chunks: list[dict]
     cleaning_stats: dict = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
+    timeline_visuals: TimelineVisualResult | None = None
+
+
+def enrich_docx_with_timeline_visuals(
+    word_data: bytes | BytesIO,
+    report: ProjectReport | None = None,
+    visual_count_mode: str = "auto",
+    use_ollama_polish: bool = False,
+    custom_prompts: dict[str, str] | None = None,
+    output_dir: str | None = None,
+    config: AppConfig | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> TimelineVisualResult:
+    """Plan, dynamically prompt, browser-render, and embed timeline visual(s) right before the .docx table."""
+    cfg = config or CONFIG
+    raw_bytes = word_data.getvalue() if isinstance(word_data, BytesIO) else bytes(word_data)
+
+    plan = plan_timeline_visuals(
+        report=report,
+        docx_data=raw_bytes,
+        visual_count_mode=visual_count_mode,
+    )
+    prompts = build_timeline_prompts(
+        plan,
+        use_ollama_polish=use_ollama_polish,
+        ollama_host=cfg.ollama_host,
+        ollama_model=cfg.ollama_model,
+    )
+    if custom_prompts:
+        for spec in prompts:
+            override = custom_prompts.get(spec.visual_id, "").strip()
+            if override:
+                spec.prompt_text = override
+
+    if not plan.visuals:
+        return TimelineVisualResult(
+            plan=plan,
+            prompts=prompts,
+            artifacts=[],
+            word_file=BytesIO(raw_bytes),
+        )
+
+    artifacts = generate_timeline_images_in_browser(
+        plan=plan,
+        prompt_specs=prompts,
+        output_dir=output_dir,
+        backend=cfg.timeline_visual_backend,
+        external_url=cfg.external_image_gen_url,
+        headless=cfg.browser_headless,
+        progress=progress,
+    )
+    updated_doc = insert_timeline_images_into_docx(raw_bytes, artifacts)
+    return TimelineVisualResult(
+        plan=plan,
+        prompts=prompts,
+        artifacts=artifacts,
+        word_file=updated_doc,
+    )
 
 
 def analyze_document(
     file_bytes: bytes,
     progress: Callable[[str], None] | None = None,
     config: AppConfig | None = None,
+    embed_timeline_visuals: bool = False,
 ) -> PipelineResult:
     """Run the complete PDF -> OCR -> Clean -> Chunk -> Classify -> LLM -> Validate -> .docx pipeline."""
     cfg = config or CONFIG
@@ -184,6 +259,20 @@ def analyze_document(
     update("Generating formatted Word (.docx) report...")
     word_file = generate_report(report)
     timings["word_generation"] = round(time.perf_counter() - t4, 3)
+
+    visual_result: TimelineVisualResult | None = None
+    if embed_timeline_visuals and report.implementation_timeline:
+        t5 = time.perf_counter()
+        update("Generating Implementation Timeline visual(s) in test browser and embedding into .docx...")
+        visual_result = enrich_docx_with_timeline_visuals(
+            word_file,
+            report=report,
+            config=cfg,
+            progress=progress,
+        )
+        word_file = visual_result.word_file
+        timings["timeline_visuals"] = round(time.perf_counter() - t5, 3)
+
     timings["total"] = round(time.perf_counter() - t0, 3)
 
     return PipelineResult(
@@ -194,6 +283,7 @@ def analyze_document(
         filtered_chunks=filtered_chunks,
         cleaning_stats=cleaning_stats,
         timings=timings,
+        timeline_visuals=visual_result,
     )
 
 

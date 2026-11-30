@@ -23,6 +23,10 @@ class AppConfig:
     batch_size: int = int(os.getenv("LLM_BATCH_SIZE", "1"))
     semantic_dedup_threshold: float = float(os.getenv("SEMANTIC_DEDUP_THRESHOLD", "0.82"))
     tesseract_cmd: str = os.getenv("TESSERACT_CMD", "")
+    timeline_visual_backend: str = os.getenv("TIMELINE_VISUAL_BACKEND", "local_browser_studio")
+    external_image_gen_url: str = os.getenv("EXTERNAL_IMAGE_GEN_URL", "https://gemini.google.com/app")
+    browser_profile_dir: str = os.getenv("BROWSER_PROFILE_DIR", ".cache/playwright_profile")
+    browser_headless: bool = os.getenv("BROWSER_HEADLESS", "false").strip().casefold() in {"1", "true", "yes"}
 
 
 CONFIG = AppConfig()

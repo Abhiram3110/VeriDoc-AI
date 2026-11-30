@@ -768,3 +768,183 @@ def test_adb_style_cumulative_month_deliverable_table():
     assert len(report2.implementation_timeline) == 5, (
         f"validate_report dropped rows; remaining: {[i.activity for i in report2.implementation_timeline]}"
     )
+
+
+def test_timeline_visual_planner_suitability_and_docx_extraction():
+    """Planner adapts image count (1 vs 2) dynamically and extracts edited timelines directly from .docx."""
+    from src.timeline_visual_planner import plan_timeline_visuals
+
+    compact_report = ProjectReport(
+        project_name="Compact Portal Upgrade",
+        implementation_timeline=[
+            TimelineItem(activity="Discovery", duration="1 week", deadline="Week 1", source_page=1, evidence="Discovery"),
+            TimelineItem(activity="Build", duration="2 weeks", deadline="Week 3", source_page=1, evidence="Build"),
+            TimelineItem(activity="Go-Live", duration="1 week", deadline="Week 4", source_page=1, evidence="Go-Live"),
+        ],
+    )
+    compact_plan = plan_timeline_visuals(report=compact_report)
+    assert len(compact_plan.visuals) == 1
+    assert compact_plan.visuals[0].role == "timeline_overview"
+    assert [(i.start_value, i.end_value) for i in compact_plan.items] == [(0.0, 1.0), (1.0, 3.0), (3.0, 4.0)]
+
+    nested_report = ProjectReport(
+        project_name="Digital Transformation Advisory",
+        implementation_timeline=[
+            TimelineItem(activity="Inception Brief", duration="1 month", deadline="Month 1", source_page=2, evidence="Inception"),
+            TimelineItem(
+                activity="Technical Audit • Hardware audit • Network security • Cloud readiness",
+                duration="2 months",
+                deadline="Month 3",
+                source_page=2,
+                evidence="Technical Audit",
+            ),
+            TimelineItem(
+                activity="Expansion Roadmap • Architecture • Governance • Training • Costing",
+                duration="3 months",
+                deadline="Month 6",
+                source_page=2,
+                evidence="Expansion Roadmap",
+            ),
+        ],
+    )
+    docx_stream = generate_report(nested_report)
+    docx_plan = plan_timeline_visuals(docx_data=docx_stream)
+    assert docx_plan.project_name == "Digital Transformation Advisory"
+    assert len(docx_plan.visuals) == 2
+    assert [v.role for v in docx_plan.visuals] == ["gantt_roadmap", "deliverable_breakdown"]
+    assert docx_plan.items[1].sub_items == ["Hardware audit", "Network security", "Cloud readiness"]
+
+
+def test_dynamic_prompt_builder_verbatim_preservation():
+    """Dynamic prompt generator includes all deliverable titles, spans, sub-items, and milestones."""
+    from src.timeline_prompt_builder import build_timeline_prompts
+    from src.timeline_visual_planner import plan_timeline_visuals
+
+    report = ProjectReport(
+        project_name="Health Records Integration",
+        implementation_timeline=[
+            TimelineItem(activity="D-01: Interface Spec", duration="3 days", deadline="Day 3", source_page=3, evidence="D-01"),
+            TimelineItem(
+                activity="Core Platform • FHIR API • Audit Log • RBAC • Load Test • Docs",
+                duration="10 days",
+                deadline="Day 13",
+                source_page=3,
+                evidence="Core Platform",
+            ),
+        ],
+    )
+    plan = plan_timeline_visuals(report=report, visual_count_mode="dual")
+    prompts = build_timeline_prompts(plan)
+    assert len(prompts) == 2
+    assert "Health Records Integration" in prompts[0].prompt_text
+    assert "Interface Spec" in prompts[0].prompt_text
+    assert "Day 3" in prompts[0].prompt_text
+    assert "FHIR API" in prompts[1].prompt_text
+    assert "RBAC" in prompts[1].prompt_text
+
+
+def test_insert_timeline_images_before_table_idempotent_and_compliant(tmp_path):
+    """Inserting images places them before the timeline table idempotently while passing formatting audit."""
+    from docx import Document
+    from docx.oxml.ns import qn
+    from PIL import Image
+    from src.report_generator import insert_timeline_images_into_docx
+
+    report = ProjectReport(
+        project_name="Smart Grid Monitoring",
+        project_overview=[ExtractedFact(content="Modernize grid telemetry.", source_page=1, evidence="grid telemetry")],
+        scope_of_work=[ExtractedFact(content="Deploy substation sensors.", source_page=1, evidence="sensors")],
+        project_objectives=[ExtractedFact(content="Cut outage response time by 40%.", source_page=1, evidence="outage")],
+        proposed_methodology=[ExtractedFact(content="Event-driven streaming ingestion.", source_page=1, evidence="streaming")],
+        additional_information=[ExtractedFact(content="24-month warranty included.", source_page=1, evidence="warranty")],
+        implementation_timeline=[
+            TimelineItem(activity="Pilot Setup", duration="2 weeks", deadline="Week 2", source_page=1, evidence="Pilot"),
+        ],
+    )
+    base_docx = generate_report(report)
+
+    img1 = tmp_path / "vis1.png"
+    img2 = tmp_path / "vis2.png"
+    Image.new("RGB", (800, 420), color=(27, 54, 93)).save(img1)
+    Image.new("RGB", (800, 420), color=(15, 118, 110)).save(img2)
+
+    enriched = insert_timeline_images_into_docx(
+        base_docx,
+        [(img1, "Figure 1: Implementation Gantt"), (img2, "Figure 2: Deliverable Breakdown")],
+    )
+    audit = verify_docx_formatting(enriched)
+    assert audit["compliant"] is True, f"Formatting issues: {audit['issues']}"
+
+    # Replace with 1 image to verify idempotent replacement without stale visuals remaining.
+    re_enriched = insert_timeline_images_into_docx(enriched, [(img1, "Figure 1: Updated Visual")])
+    re_enriched.seek(0)
+    doc = Document(re_enriched)
+    body_tags = []
+    in_tl = False
+    for el in doc.element.body.iterchildren():
+        txt = "".join(t.text or "" for t in el.findall(".//" + qn("w:t"))).strip()
+        if el.tag.endswith("}p") and txt == "Implementation Timeline":
+            in_tl = True
+            body_tags.append(("heading", txt))
+        elif in_tl and el.tag.endswith("}p"):
+            has_img = el.find(".//" + qn("w:drawing")) is not None
+            body_tags.append(("img" if has_img else "p", txt))
+        elif in_tl and el.tag.endswith("}tbl"):
+            body_tags.append(("tbl", "TABLE"))
+            break
+
+    assert body_tags == [
+        ("heading", "Implementation Timeline"),
+        ("img", ""),
+        ("p", "Figure 1: Updated Visual"),
+        ("tbl", "TABLE"),
+    ]
+
+
+def test_browser_studio_generates_pngs_and_enriches_docx(tmp_path):
+    """End-to-end test-browser studio renders real PNG visuals and embeds them before the .docx table."""
+    from docx import Document
+    from docx.oxml.ns import qn
+    from src.pipeline import enrich_docx_with_timeline_visuals
+
+    report = ProjectReport(
+        project_name="National e-Procurement Rollout",
+        project_overview=[ExtractedFact(content="Launch digital tendering.", source_page=1, evidence="digital tendering")],
+        scope_of_work=[ExtractedFact(content="Build supplier portal.", source_page=1, evidence="supplier portal")],
+        project_objectives=[ExtractedFact(content="Improve transparency.", source_page=1, evidence="transparency")],
+        proposed_methodology=[ExtractedFact(content="Modular microservices.", source_page=1, evidence="microservices")],
+        additional_information=[ExtractedFact(content="Support for 12 months.", source_page=1, evidence="12 months")],
+        implementation_timeline=[
+            TimelineItem(activity="Inception Plan", duration="1 month", deadline="Month 1", source_page=2, evidence="Inception"),
+            TimelineItem(
+                activity="Platform Assessment • Hardware sizing • API gateway • Security review • Capacity plan • DR drill",
+                duration="2 months",
+                deadline="Month 3",
+                source_page=2,
+                evidence="Assessment",
+            ),
+            TimelineItem(activity="Final Handover", duration="3 months", deadline="Month 6", source_page=2, evidence="Handover"),
+        ],
+    )
+    base_docx = generate_report(report)
+    cfg = AppConfig(browser_headless=True, timeline_visual_backend="local_browser_studio")
+
+    res = enrich_docx_with_timeline_visuals(
+        base_docx,
+        report=report,
+        output_dir=str(tmp_path / "studio_out"),
+        config=cfg,
+    )
+    assert len(res.artifacts) == 2
+    for art in res.artifacts:
+        assert art.image_path.exists()
+        assert art.image_path.stat().st_size > 5000
+        assert art.width_px >= 1000 and art.height_px >= 400
+
+    audit = verify_docx_formatting(res.word_file)
+    assert audit["compliant"] is True, f"Formatting issues: {audit['issues']}"
+
+    res.word_file.seek(0)
+    doc = Document(res.word_file)
+    drawings = [el for el in doc.element.body.findall(".//" + qn("w:drawing"))]
+    assert len(drawings) == 2

@@ -1,6 +1,8 @@
 """Formatted Microsoft Word (.docx) report generator complying with assessment specifications."""
 
+from collections.abc import Sequence
 from io import BytesIO
+from pathlib import Path
 
 from docx import Document
 from docx.enum.table import WD_TABLE_ALIGNMENT
@@ -8,6 +10,7 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
+from PIL import Image
 
 from src.schemas import ProjectReport
 
@@ -111,6 +114,161 @@ def _render_narrative_section(doc: Document, report: ProjectReport, title: str, 
         _add_body_paragraph(doc, content, bullet=use_bullets)
 
 
+def _set_row_cant_split(row) -> None:
+    """Prevent a table row from splitting across page breaks."""
+    tr_pr = row._tr.get_or_add_trPr()
+    tr_pr.append(OxmlElement("w:cantSplit"))
+
+
+def _set_row_header(row) -> None:
+    """Mark row 0 as a repeating header row across page breaks."""
+    tr_pr = row._tr.get_or_add_trPr()
+    tr_pr.append(OxmlElement("w:tblHeader"))
+
+
+def _resolve_image_payload(entry) -> tuple[BytesIO, str]:
+    """Normalize an artifact object or (bytes/path, caption) pair into (BytesIO, caption)."""
+    if hasattr(entry, "image_path"):
+        data = Path(entry.image_path).read_bytes()
+        caption = getattr(entry, "caption", "") or ""
+        return BytesIO(data), caption
+    if isinstance(entry, tuple) and len(entry) >= 2:
+        src, caption = entry[0], str(entry[1] or "")
+        if isinstance(src, (bytes, bytearray)):
+            return BytesIO(src), caption
+        if isinstance(src, BytesIO):
+            src.seek(0)
+            return BytesIO(src.read()), caption
+        return BytesIO(Path(src).read_bytes()), caption
+    if isinstance(entry, (str, Path)):
+        return BytesIO(Path(entry).read_bytes()), ""
+    raise ValueError(f"Unsupported timeline image entry: {type(entry).__name__}")
+
+
+def _add_scaled_picture_run(run, img_bytes: BytesIO, max_width_in: float = 6.6, max_height_in: float = 7.4) -> None:
+    """Embed a raster image preserving aspect ratio within page margin bounds."""
+    img_bytes.seek(0)
+    with Image.open(img_bytes) as pil_img:
+        w_px, h_px = pil_img.size
+    img_bytes.seek(0)
+    if w_px <= 0 or h_px <= 0:
+        run.add_picture(img_bytes, width=Inches(max_width_in))
+        return
+    projected_h = (h_px / w_px) * max_width_in
+    if projected_h > max_height_in:
+        run.add_picture(img_bytes, height=Inches(max_height_in))
+    else:
+        run.add_picture(img_bytes, width=Inches(max_width_in))
+
+
+def _xml_paragraph_text(el) -> str:
+    """Extract clean text from a Word <w:p> element without OxmlElement.itertext() duplication."""
+    return "".join(t.text or "" for t in el.findall(".//" + qn("w:t"))).strip()
+
+
+def insert_timeline_images_into_docx(
+    docx_data: bytes | BytesIO | str | Path,
+    images: Sequence,
+    save_path: str | Path | None = None,
+) -> BytesIO:
+    """Insert generated timeline image(s) right before the Implementation Timeline table inside a .docx."""
+    if isinstance(docx_data, (str, Path)):
+        doc_path = Path(docx_data)
+        doc = Document(str(doc_path))
+        effective_save = Path(save_path) if save_path else doc_path
+    elif isinstance(docx_data, (bytes, bytearray)):
+        doc = Document(BytesIO(docx_data))
+        effective_save = Path(save_path) if save_path else None
+    else:
+        docx_data.seek(0)
+        doc = Document(docx_data)
+        effective_save = Path(save_path) if save_path else None
+
+    if not images:
+        out = BytesIO()
+        doc.save(out)
+        out.seek(0)
+        return out
+
+    body = doc.element.body
+    children = list(body.iterchildren())
+
+    heading_el = None
+    table_el = None
+    for idx, el in enumerate(children):
+        if el.tag.endswith("}p"):
+            txt = _xml_paragraph_text(el).casefold()
+            if txt == "implementation timeline":
+                heading_el = el
+                for nxt in children[idx + 1 :]:
+                    if nxt.tag.endswith("}tbl"):
+                        table_el = nxt
+                        break
+                    if nxt.tag.endswith("}p"):
+                        # Stop searching if another Heading 1 appears first.
+                        p_pr = nxt.find(qn("w:pPr"))
+                        p_style = p_pr.find(qn("w:pStyle")) if p_pr is not None else None
+                        if p_style is not None and "heading" in (p_style.get(qn("w:val"), "")).casefold():
+                            break
+                break
+
+    if table_el is None and doc.tables:
+        table_el = doc.tables[0]._tbl
+
+    # Remove previously inserted timeline visuals strictly between heading_el and table_el.
+    if heading_el is not None and table_el is not None:
+        between = False
+        for el in list(body.iterchildren()):
+            if el is heading_el:
+                between = True
+                continue
+            if el is table_el:
+                break
+            if between and el.tag.endswith("}p"):
+                has_drawing = el.find(".//" + qn("w:drawing")) is not None
+                txt = _xml_paragraph_text(el)
+                if has_drawing or txt.casefold().startswith("figure "):
+                    body.remove(el)
+
+    created_elements = []
+    for entry in images:
+        img_stream, caption = _resolve_image_payload(entry)
+
+        img_p = doc.add_paragraph()
+        img_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        img_p.paragraph_format.space_before = Pt(4)
+        img_p.paragraph_format.space_after = Pt(2)
+        img_p.paragraph_format.keep_with_next = bool(caption)
+        pic_run = img_p.add_run()
+        _add_scaled_picture_run(pic_run, img_stream)
+        created_elements.append(img_p._p)
+
+        if caption:
+            cap_p = doc.add_paragraph()
+            cap_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            cap_p.paragraph_format.space_before = Pt(0)
+            cap_p.paragraph_format.space_after = Pt(8)
+            cap_p.paragraph_format.keep_with_next = True
+            cap_run = cap_p.add_run(caption)
+            _style_run(cap_run, size_pt=11, bold=False, color=_DARK_TEXT)
+            cap_run.italic = True
+            created_elements.append(cap_p._p)
+
+    # Move newly built image + caption paragraphs right before the timeline table.
+    if table_el is not None:
+        for el in created_elements:
+            table_el.addprevious(el)
+
+    output = BytesIO()
+    doc.save(output)
+    output.seek(0)
+    if effective_save is not None:
+        effective_save.parent.mkdir(parents=True, exist_ok=True)
+        effective_save.write_bytes(output.getvalue())
+        output.seek(0)
+    return output
+
+
 def generate_report(report: ProjectReport) -> BytesIO:
     """Generate a professionally formatted Word (.docx) report from a validated ProjectReport."""
     doc = Document()
@@ -161,6 +319,8 @@ def generate_report(report: ProjectReport) -> BytesIO:
 
     col_widths = [Inches(0.6), Inches(3.2), Inches(1.3), Inches(1.7)]
     headers = ["S.No", "Activity", "Duration", "Deadline"]
+    _set_row_header(table.rows[0])
+    _set_row_cant_split(table.rows[0])
     for idx, label in enumerate(headers):
         cell = table.rows[0].cells[idx]
         cell.width = col_widths[idx]
@@ -173,7 +333,9 @@ def generate_report(report: ProjectReport) -> BytesIO:
 
     timeline_rows = report.implementation_timeline
     if not timeline_rows:
-        row_cells = table.add_row().cells
+        row = table.add_row()
+        _set_row_cant_split(row)
+        row_cells = row.cells
         values = ["1", "Not specified", "Not specified", "Not specified"]
         for idx, value in enumerate(values):
             row_cells[idx].width = col_widths[idx]
@@ -182,7 +344,9 @@ def generate_report(report: ProjectReport) -> BytesIO:
             _style_run(run, size_pt=11, bold=False, color=_DARK_TEXT)
     else:
         for row_num, item in enumerate(timeline_rows, start=1):
-            row_cells = table.add_row().cells
+            row = table.add_row()
+            _set_row_cant_split(row)
+            row_cells = row.cells
             values = [str(row_num), item.activity, item.duration, item.deadline]
             for idx, value in enumerate(values):
                 row_cells[idx].width = col_widths[idx]
