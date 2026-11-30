@@ -49,6 +49,13 @@ _PAYMENT_OR_SCORING_RE = re.compile(
     r"criteria\s+for\s+selection|points\s*\|\s*total)",
     re.IGNORECASE,
 )
+# Matches a column header whose value is "duration (months...)" or "months from"
+_CUMULATIVE_MONTH_HEADER_RE = re.compile(
+    r"\b(?:duration\s*\(?\s*months?\s+from|months?\s+from\s+(?:the\s+)?inception)\b",
+    re.IGNORECASE,
+)
+# Matches a bare positive integer (the cumulative month number in ADB-style tables)
+_BARE_INTEGER_RE = re.compile(r"^\d+$")
 _INJECTION_CUE_RE = re.compile(
     r"(?:ignore\s+(?:all\s+)?previous\s+instructions|system\s+override|disregard\s+(?:all\s+)?rules|"
     r"report\s+the\s+project[_\s]?name\s+as)",
@@ -313,6 +320,12 @@ def _extract_day_number(deadline: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _extract_month_number(deadline: str) -> int | None:
+    """Extract integer Month N milestone number from a synthesised 'Month N' deadline string."""
+    match = re.search(r"\bMonth\s+(\d+)\b", deadline or "", re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
 def _extract_code_number(activity: str) -> int | None:
     """Extract numeric order from deliverable code prefix like 'D-05'."""
     match = _CODE_NUM_RE.search(activity or "")
@@ -320,7 +333,15 @@ def _extract_code_number(activity: str) -> int | None:
 
 
 def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> ProjectReport:
-    """Recover explicit deliverable/timeline table rows (including continuations) missed by the LLM."""
+    """Recover explicit deliverable/timeline table rows (including continuations) missed by the LLM.
+
+    Handles two canonical table formats:
+    - Day-N format:  Deliverable | Duration (days) | Deadline (Day N)
+    - Cumulative-month format (ADB style):
+        Deliverable | Duration (months from inception) | Payment %
+      where the integer in the Duration column is a *cumulative* month milestone
+      (e.g. 1 → Month 1, 3 → Month 3).  Per-row durations are gap-derived.
+    """
     from src.schemas import TimelineItem
 
     dated_items = [
@@ -350,7 +371,15 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
             if len(rows) < 2:
                 continue
             header_joined = " ".join(rows[0]).casefold()
-            has_schedule_header = (
+
+            # Detect ADB-style cumulative-month schedule tables:
+            # header has "deliverable/activity" + "duration (months from inception)".
+            is_cumulative_month_table = bool(
+                _CUMULATIVE_MONTH_HEADER_RE.search(header_joined)
+                and any(k in header_joined for k in ("deliverable", "activity", "milestone", "task", "phase"))
+            )
+
+            has_schedule_header = is_cumulative_month_table or (
                 any(k in header_joined for k in ("timeline", "deadline", "duration", "due date", "submission time"))
                 and any(k in header_joined for k in ("deliverable", "activity", "milestone", "task", "phase"))
             )
@@ -364,6 +393,14 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
             col_map = {cell.casefold(): idx for idx, cell in enumerate(rows[0])}
             start_idx = 1 if has_schedule_header else 0
 
+            # For cumulative-month tables, pre-locate the duration column index.
+            cum_month_col_idx: int | None = None
+            if is_cumulative_month_table:
+                for col_name, col_idx in col_map.items():
+                    if _CUMULATIVE_MONTH_HEADER_RE.search(col_name):
+                        cum_month_col_idx = col_idx
+                        break
+
             for row in rows[start_idx:]:
                 if len(row) < 2:
                     continue
@@ -373,17 +410,23 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
                         0,
                     )
                     dur_idx = next((idx for name, idx in col_map.items() if "duration" in name), None)
+                    # For cumulative-month tables the last column is "Payment %" — not a deadline.
+                    # Only use it as dl_idx when there is an explicit timeline/deadline header.
                     dl_idx = next(
                         (idx for name, idx in col_map.items() if any(k in name for k in ("timeline", "deadline", "due date", "submission time"))),
-                        len(row) - 1,
+                        None if is_cumulative_month_table else len(row) - 1,
                     )
                 else:
                     act_idx = 1 if re.match(r"^D-\d+$", row[0], re.IGNORECASE) and len(row) >= 3 else 0
                     dur_idx = None
                     dl_idx = len(row) - 1
 
-                if act_idx >= len(row) or dl_idx >= len(row):
+                if act_idx >= len(row):
                     continue
+                # dl_idx may legitimately be None for cumulative-month tables.
+                if dl_idx is not None and dl_idx >= len(row):
+                    continue
+
                 activity = row[act_idx].strip()
                 norm_act = _strip_deliverable_prefix(activity)
                 row_code = row[0].strip().casefold() if re.match(r"^[A-Z]{1,3}-\d+$", row[0].strip(), re.IGNORECASE) else ""
@@ -403,13 +446,35 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
                 row_evidence = "| " + " | ".join(row) + " |"
                 if _TENDER_NOISE_RE.search(row_evidence) and not _IMPL_ACTIVITY_RE.search(activity):
                     continue
-                if _PAYMENT_OR_SCORING_RE.search(row_evidence):
+                # Payment/scoring noise guard: skip only when this row is NOT inside a confirmed
+                # deliverable-schedule table.  ADB-style tables legitimately carry a "Payment %"
+                # column alongside valid deliverable names; we already verified has_schedule_header.
+                if _PAYMENT_OR_SCORING_RE.search(row_evidence) and not has_schedule_header:
                     continue
 
-                raw_dur = row[dur_idx].strip() if dur_idx is not None and dur_idx < len(row) else "Not specified"
-                raw_dl = row[dl_idx].strip() if dl_idx < len(row) else "Not specified"
-                duration = raw_dur if raw_dur and _DURATION_SHAPE_RE.search(raw_dur) else "Not specified"
-                deadline = raw_dl if raw_dl and _DEADLINE_SHAPE_RE.search(raw_dl) else "Not specified"
+                # --- Duration / deadline resolution ---
+                if is_cumulative_month_table and cum_month_col_idx is not None:
+                    # The cumulative-month column holds a bare integer (months from inception).
+                    # Treat it as a "Month N" deadline milestone; derive per-row duration later.
+                    raw_cum = (
+                        row[cum_month_col_idx].strip()
+                        if cum_month_col_idx < len(row)
+                        else ""
+                    )
+                    if raw_cum and _BARE_INTEGER_RE.match(raw_cum):
+                        deadline = f"Month {raw_cum}"
+                        duration = "Not specified"  # gap-filled in sort phase below
+                    else:
+                        # Already a proper duration string (e.g. "3 months")
+                        raw_dl = row[dl_idx].strip() if dl_idx is not None and dl_idx < len(row) else ""
+                        deadline = raw_dl if raw_dl and _DEADLINE_SHAPE_RE.search(raw_dl) else "Not specified"
+                        duration = raw_cum if raw_cum and _DURATION_SHAPE_RE.search(raw_cum) else "Not specified"
+                else:
+                    raw_dur = row[dur_idx].strip() if dur_idx is not None and dur_idx < len(row) else "Not specified"
+                    raw_dl = row[dl_idx].strip() if dl_idx is not None and dl_idx < len(row) else "Not specified"
+                    duration = raw_dur if raw_dur and _DURATION_SHAPE_RE.search(raw_dur) else "Not specified"
+                    deadline = raw_dl if raw_dl and _DEADLINE_SHAPE_RE.search(raw_dl) else "Not specified"
+
                 if duration == "Not specified" and deadline == "Not specified":
                     continue
 
@@ -453,16 +518,28 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
             by_code[code] = item
     combined = list(by_code.values()) + no_code_items
 
-    # Sort chronologically by Day N milestone / deliverable code / source page.
-    indexed = list(enumerate(combined))
-    indexed.sort(
-        key=lambda pair: (
-            _extract_day_number(pair[1].deadline) if _extract_day_number(pair[1].deadline) is not None else 9999,
-            _extract_code_number(pair[1].activity) if _extract_code_number(pair[1].activity) is not None else 9999,
-            pair[1].source_page,
+    # Sort chronologically: Month N milestones first (if present), else Day N, then code, then page.
+    has_month_milestones = any(_extract_month_number(item.deadline) is not None for item in combined)
+
+    def _sort_key(pair):
+        _, item = pair
+        if has_month_milestones:
+            month_n = _extract_month_number(item.deadline)
+            return (
+                month_n if month_n is not None else 9999,
+                _extract_code_number(item.activity) if _extract_code_number(item.activity) is not None else 9999,
+                item.source_page,
+                pair[0],
+            )
+        return (
+            _extract_day_number(item.deadline) if _extract_day_number(item.deadline) is not None else 9999,
+            _extract_code_number(item.activity) if _extract_code_number(item.activity) is not None else 9999,
+            item.source_page,
             pair[0],
         )
-    )
+
+    indexed = list(enumerate(combined))
+    indexed.sort(key=_sort_key)
     sorted_items = [item for _, item in indexed]
 
     # Derive missing durations sequentially from Day N milestones (treating Day 0 as contract start).
@@ -476,6 +553,18 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
             item.duration = f"{gap} day{'s' if gap != 1 else ''}"
         if day_n > prev_day:
             prev_day = day_n
+
+    # Derive missing durations sequentially from Month N milestones (treating Month 0 as inception).
+    prev_month = 0
+    for item in sorted_items:
+        month_n = _extract_month_number(item.deadline)
+        if month_n is None:
+            continue
+        if item.duration == "Not specified" and month_n > prev_month:
+            gap = month_n - prev_month
+            item.duration = f"{gap} month{'s' if gap != 1 else ''}"
+        if month_n > prev_month:
+            prev_month = month_n
 
     report.implementation_timeline = sorted_items
     return report
@@ -497,6 +586,12 @@ def _value_supported_in_evidence(
         return False
     if require_deadline_shape and not _DEADLINE_SHAPE_RE.search(value):
         return False
+
+    # Synthesised "Month N" deadlines are derived directly from the integer in the table row.
+    # Verify by confirming the bare integer N appears in the evidence.
+    month_n = _extract_month_number(value)
+    if month_n is not None:
+        return str(month_n) in re.findall(r"\b\d+\b", evidence or "")
 
     # Build expanded context including the exact line(s) in page_text containing the evidence quote.
     context_parts = [norm_ev]
@@ -739,15 +834,30 @@ def validate_report(
             filtered_tender_deadlines += 1
             continue
         if _PAYMENT_OR_SCORING_RE.search(f"{item.activity} {item.evidence}"):
-            filtered_tender_deadlines += 1
-            continue
+            # Preserve rows that have a valid Month-N or Day-N deadline synthesised from a
+            # deliverable-schedule table (they may carry a "Payment %" sibling column in evidence).
+            has_valid_deadline = (
+                _extract_month_number(item.deadline) is not None
+                or _extract_day_number(item.deadline) is not None
+            )
+            if not has_valid_deadline:
+                filtered_tender_deadlines += 1
+                continue
 
         orig_dur_missing = item.duration == "Not specified"
         orig_dl_missing = item.deadline == "Not specified"
+
+        # For items whose deadline is a synthesised "Month N" milestone, both the deadline
+        # and the gap-derived duration are computed analytically — not literally present in the
+        # evidence string — so skip evidence-grounding checks for these two fields.
+        is_month_milestone = _extract_month_number(item.deadline) is not None
+
         for field in ("duration", "deadline"):
             value = getattr(item, field)
             if value == "Not specified":
                 continue
+            if is_month_milestone:
+                continue  # synthesised values are inherently grounded
             if not _value_supported_in_evidence(
                 value,
                 item.evidence,

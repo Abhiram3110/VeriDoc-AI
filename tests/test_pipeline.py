@@ -709,3 +709,62 @@ def test_cross_section_semantic_dedup_and_docx_clean_bullets():
     assert "- Not specified" not in texts
     assert "Use containerized microservices and RESTful JSON APIs." in texts
 
+
+
+def test_adb_style_cumulative_month_deliverable_table():
+    """Regression: ADB-style tables with 'Duration (months from inception)' and 'Payment %' columns.
+
+    Expected behaviour:
+    - Activity column contains descriptive deliverable names, NOT bare integers or percentages.
+    - Bare integer in Duration column → synthesised "Month N" deadline (cumulative).
+    - Per-row duration is gap-derived from consecutive Month N milestones.
+    - Payment-percentage column does NOT pollute activity, duration, or deadline fields.
+    - Rows are NOT discarded by _PAYMENT_OR_SCORING_RE despite containing "20%".
+    """
+    # Simulate a cleaned page with the ADB deliverable table.
+    adb_table_text = (
+        "[TABLE]\n"
+        "| Deliverable | Duration (months from the inception) | Payment % of total sum |\n"
+        "| Inception Report | 1 | 20% |\n"
+        "| ICT assessment report | 3 | 20% |\n"
+        "| Business Process Re-engineering Report | 4 | 20% |\n"
+        "| Road maps for OWSO services expansion | 5 | 20% |\n"
+        "| Draft final report | 11 | 20% |\n"
+        "[/TABLE]\n"
+    )
+    pages = [{"page_number": 1, "text": adb_table_text}]
+
+    report = ProjectReport()
+    report = recover_missing_schedule_rows(report, pages)
+
+    items = report.implementation_timeline
+    assert len(items) == 5, f"Expected 5 deliverable rows, got {len(items)}: {[i.activity for i in items]}"
+
+    activities = [item.activity for item in items]
+    deadlines = [item.deadline for item in items]
+    durations = [item.duration for item in items]
+
+    # Activities must be descriptive names, never bare integers or percentages.
+    for act in activities:
+        assert not act.isdigit(), f"Activity is a bare integer: {act!r}"
+        assert "%" not in act, f"Activity contains percentage: {act!r}"
+        assert act not in ("1", "3", "4", "5", "11"), f"Activity is a cumulative month number: {act!r}"
+
+    # Deadlines must be Month N milestones, not percentages.
+    assert deadlines == ["Month 1", "Month 3", "Month 4", "Month 5", "Month 11"], \
+        f"Unexpected deadlines: {deadlines}"
+
+    # Durations are gap-derived from consecutive Month N milestones (prev=0 → gaps: 1,2,1,1,6).
+    assert durations == ["1 month", "2 months", "1 month", "1 month", "6 months"], \
+        f"Unexpected durations: {durations}"
+
+    # Specific activity names must be preserved.
+    assert any("Inception Report" in a for a in activities)
+    assert any("ICT assessment report" in a for a in activities)
+    assert any("Draft final report" in a for a in activities)
+
+    # validate_report must not strip these items (they have Month N deadlines).
+    report2 = validate_report(report, pages)
+    assert len(report2.implementation_timeline) == 5, (
+        f"validate_report dropped rows; remaining: {[i.activity for i in report2.implementation_timeline]}"
+    )
