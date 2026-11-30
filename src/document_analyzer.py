@@ -57,7 +57,7 @@ _PROCUREMENT_ADMIN_RE = re.compile(
 _CORE_TECHNICAL_DELIVERABLE_RE = re.compile(
     r"(?:expected\s+outputs\s+and\s+deliverables|deliverable\s+id|\bD-\d+\b|"
     r"\bFR-\d+\b|\bTR-\d+\b|terms\s+of\s+reference|scope\s+of\s+work|"
-    r"specific\s+objectives|proposed\s+methodology)",
+    r"specific\s+objectives|proposed\s+methodology|duration\s+of\s+the\s+work|duty\s+station)",
     re.IGNORECASE,
 )
 
@@ -120,8 +120,9 @@ def _should_keep_chunk(
     """Decide whether a chunk carries relevant project information or noise/boilerplate."""
     combined = f"{heading_context}\n{text}"
     if _HARD_PROCUREMENT_RE.search(combined) and not re.search(
-        r"(?:expected\s+outputs\s+and\s+deliverables|\bD-\d+\b|\bFR-\d+\b|\bTR-\d+\b)",
-        text,
+        r"(?:expected\s+outputs\s+and\s+deliverables|\bD-\d+\b|\bFR-\d+\b|\bTR-\d+\b|"
+        r"duration\s+of\s+the\s+work|duty\s+station)",
+        combined,
         re.IGNORECASE,
     ):
         return False, "Tender evaluation rubric, HR staffing table, or payment schedule"

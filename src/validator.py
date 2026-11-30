@@ -54,6 +54,42 @@ _INJECTION_CUE_RE = re.compile(
     r"report\s+the\s+project[_\s]?name\s+as)",
     re.IGNORECASE,
 )
+_DELIVERABLE_CODE_RE = re.compile(r"^([A-Z]{1,3}-\d+)(?::\s*(.+))?$", re.IGNORECASE)
+_DAY_NUM_RE = re.compile(r"\bDay\s+(\d+)\b", re.IGNORECASE)
+_CODE_NUM_RE = re.compile(r"\b[A-Z]{1,3}-(\d+)\b", re.IGNORECASE)
+_TEMPORAL_ONLY_ACTIVITY_RE = re.compile(
+    r"^(?:"
+    r"(?:day|week|month|quarter|phase|sprint)\s*\d+(?:\s*(?:to|-|–|and|,)\s*(?:day|week|month)?\s*\d+)*|"
+    r"\d+(?:\.\d+)?\s*(?:calendar\s+)?(?:day|days|week|weeks|month|months|year|years|hr|hrs|hour|hours)|"
+    r"\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:19|20)\d{2}|"
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+(?:19|20)\d{2}|"
+    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|Q[1-4]\s*(?:19|20)\d{2}|"
+    r"[A-Z]{1,3}-\d+|\d+"
+    r")$",
+    re.IGNORECASE,
+)
+_METADATA_LABEL_RE = re.compile(
+    r"^(?:contract\s+duration|expected\s+start\s+date|type\s+of\s+contract|duty\s+station|"
+    r"consultancy\s+title|project\s+titt?le|timeframe|duration\s+of\s+the\s+work)$",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_TEXTS = {
+    "",
+    "not specified",
+    "not specified in the document",
+    "none",
+    "none specified",
+    "n/a",
+    "na",
+    "not applicable",
+    "not available",
+    "not mentioned",
+    "tbd",
+    "to be determined",
+    "unknown",
+}
 _STOPWORDS = {
     "a",
     "an",
@@ -107,6 +143,68 @@ def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", text or "").strip().casefold()
 
 
+def _strip_bullet_prefix(text: str) -> str:
+    """Remove leading markdown/unicode bullet symbols from a narrative line."""
+    return re.sub(r"^[\s\-*•]+", "", text or "").strip()
+
+
+def _is_placeholder_text(text: str) -> bool:
+    """Return True if text is empty or a placeholder such as 'Not specified' or 'N/A'."""
+    cleaned = _strip_bullet_prefix(text).rstrip(".:;").strip().casefold()
+    return cleaned in _PLACEHOLDER_TEXTS
+
+
+def _is_non_activity_label(activity: str) -> bool:
+    """Return True if an activity label is a placeholder, bare day/date/duration, or metadata key."""
+    if _is_placeholder_text(activity):
+        return True
+    cleaned = re.sub(r"\s+", " ", (activity or "").strip()).strip(".:;- ")
+    return bool(_TEMPORAL_ONLY_ACTIVITY_RE.match(cleaned) or _METADATA_LABEL_RE.match(cleaned))
+
+
+def _extract_deliverable_code(text: str) -> str:
+    """Extract normalized deliverable code prefix (e.g. 'd-05') if present."""
+    match = _CODE_NUM_RE.search(text or "")
+    return match.group(0).casefold() if match else ""
+
+
+def _strip_deliverable_prefix(activity: str) -> str:
+    """Strip leading 'D-01:' code prefix for normalized activity title comparison."""
+    cleaned = re.sub(r"^[A-Z]{1,3}-\d+\s*[:\-]\s*", "", (activity or "").strip(), flags=re.IGNORECASE)
+    return normalize(cleaned)
+
+
+def _find_matching_line(evidence: str, page_text: str) -> str:
+    """Locate the line in page_text containing the evidence quote."""
+    if not page_text or not evidence:
+        return ""
+    norm_ev = normalize(evidence)
+    pipe_ev = _strip_table_pipes(evidence)
+    for line in page_text.splitlines():
+        norm_line = normalize(line)
+        if (norm_ev and norm_ev in norm_line) or (pipe_ev and pipe_ev in _strip_table_pipes(line)):
+            return line
+    return ""
+
+
+def _repair_activity_from_table_row(activity: str, matched_line: str) -> str:
+    """Recover full deliverable title from a table row when activity is a bare code or Day N token."""
+    if not matched_line or "|" not in matched_line:
+        return activity
+    stripped = (activity or "").strip()
+    is_bare_code = bool(re.match(r"^[A-Z]{1,3}-\d+$", stripped, re.IGNORECASE))
+    if not (is_bare_code or _is_non_activity_label(stripped)):
+        return activity
+
+    cells = [c.strip() for c in matched_line.strip().strip("|").split("|") if c.strip()]
+    if len(cells) >= 2 and re.match(r"^[A-Z]{1,3}-\d+$", cells[0], re.IGNORECASE):
+        if not _is_non_activity_label(cells[1]):
+            return f"{cells[0]}: {cells[1]}"
+    elif len(cells) >= 2 and not _is_non_activity_label(cells[0]):
+        return cells[0]
+    return activity
+
+
 def _strip_table_pipes(text: str) -> str:
     """Normalize text while ignoring table markdown delimiters."""
     cleaned = re.sub(r"\[/?TABLE\]", " ", text or "")
@@ -151,6 +249,15 @@ def evidence_matches_page(evidence: str, page_text: str) -> bool:
         candidate = " ".join(page_tokens[start : start + win_len])
         if SequenceMatcher(None, ev_joined, candidate).ratio() >= 0.86:
             return True
+
+    # Tolerate 1-2 omitted filler words in longer quotes via local meaningful-token containment.
+    ev_meaningful = set(_meaningful_tokens(evidence))
+    if len(ev_meaningful) >= 4:
+        span = min(len(page_tokens), len(ev_tokens) + 8)
+        for start in range(0, len(page_tokens) - span + 1):
+            window_tokens = set(page_tokens[start : start + span])
+            if len(ev_meaningful & window_tokens) / len(ev_meaningful) >= 0.80:
+                return True
     return False
 
 
@@ -182,23 +289,10 @@ def _backfill_temporal_from_evidence(
     allow_deadline_backfill: bool = True,
 ) -> None:
     """Recover explicit durations, deadlines, and deliverable titles from verified table rows."""
-    search_pool = item.evidence or ""
-    matched_line = ""
-    if page_text:
-        norm_ev = normalize(item.evidence)
-        pipe_ev = _strip_table_pipes(item.evidence)
-        for line in page_text.splitlines():
-            norm_line = normalize(line)
-            if (norm_ev and norm_ev in norm_line) or (pipe_ev and pipe_ev in _strip_table_pipes(line)):
-                matched_line = line
-                search_pool = f"{search_pool} {line}"
-                break
+    matched_line = _find_matching_line(item.evidence, page_text)
+    search_pool = f"{item.evidence or ''} {matched_line}".strip()
 
-    # Expand bare code activities like "D-05" using the matched table row title.
-    if matched_line and "|" in matched_line and re.match(r"^[A-Z]{1,3}-\d+$", item.activity.strip(), re.IGNORECASE):
-        cells = [c.strip() for c in matched_line.strip().strip("|").split("|") if c.strip()]
-        if len(cells) >= 2 and normalize(cells[0]) == normalize(item.activity):
-            item.activity = f"{cells[0]}: {cells[1]}"
+    item.activity = _repair_activity_from_table_row(item.activity, matched_line)
 
     if allow_duration_backfill and item.duration == "Not specified":
         dur_match = _DURATION_SHAPE_RE.search(search_pool)
@@ -213,6 +307,18 @@ def _backfill_temporal_from_evidence(
                 item.deadline = candidate
 
 
+def _extract_day_number(deadline: str) -> int | None:
+    """Extract integer Day N milestone number from a deadline string."""
+    match = _DAY_NUM_RE.search(deadline or "")
+    return int(match.group(1)) if match else None
+
+
+def _extract_code_number(activity: str) -> int | None:
+    """Extract numeric order from deliverable code prefix like 'D-05'."""
+    match = _CODE_NUM_RE.search(activity or "")
+    return int(match.group(1)) if match else None
+
+
 def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> ProjectReport:
     """Recover explicit deliverable/timeline table rows (including continuations) missed by the LLM."""
     from src.schemas import TimelineItem
@@ -220,10 +326,15 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
     dated_items = [
         item
         for item in report.implementation_timeline
-        if item.duration != "Not specified" or item.deadline != "Not specified"
+        if not _is_non_activity_label(item.activity)
+        and (item.duration != "Not specified" or item.deadline != "Not specified")
     ]
-    existing_activities = {normalize(item.activity) for item in dated_items}
-    existing_evidence = {normalize(item.evidence) for item in dated_items}
+    existing_titles = {_strip_deliverable_prefix(item.activity) for item in dated_items}
+    existing_codes = {
+        code
+        for item in dated_items
+        if (code := _extract_deliverable_code(item.activity) or _extract_deliverable_code(item.evidence))
+    }
     recovered: list[TimelineItem] = []
     in_schedule_table = False
 
@@ -274,12 +385,25 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
                 if act_idx >= len(row) or dl_idx >= len(row):
                     continue
                 activity = row[act_idx].strip()
-                norm_act = normalize(activity)
-                if not activity or norm_act in existing_activities:
+                norm_act = _strip_deliverable_prefix(activity)
+                row_code = row[0].strip().casefold() if re.match(r"^[A-Z]{1,3}-\d+$", row[0].strip(), re.IGNORECASE) else ""
+                if not activity or _is_non_activity_label(activity):
                     continue
-                if any(norm_act in ex or ex in norm_act for ex in existing_activities):
+                if row_code and row_code in existing_codes:
                     continue
-                if any(norm_act in ev for ev in existing_evidence):
+                if norm_act in existing_titles:
+                    continue
+                if any(
+                    (norm_act in title or title in norm_act)
+                    for title in existing_titles
+                    if len(title) >= 6
+                ):
+                    continue
+
+                row_evidence = "| " + " | ".join(row) + " |"
+                if _TENDER_NOISE_RE.search(row_evidence) and not _IMPL_ACTIVITY_RE.search(activity):
+                    continue
+                if _PAYMENT_OR_SCORING_RE.search(row_evidence):
                     continue
 
                 raw_dur = row[dur_idx].strip() if dur_idx is not None and dur_idx < len(row) else "Not specified"
@@ -289,10 +413,10 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
                 if duration == "Not specified" and deadline == "Not specified":
                     continue
 
-                label = f"{row[0].strip()}: {activity}" if re.match(r"^D-\d+$", row[0], re.IGNORECASE) and act_idx != 0 else activity
-                row_evidence = "| " + " | ".join(row) + " |"
-                existing_activities.add(norm_act)
-                existing_activities.add(normalize(label))
+                label = f"{row[0].strip()}: {activity}" if row_code and act_idx != 0 else activity
+                if row_code:
+                    existing_codes.add(row_code)
+                existing_titles.add(norm_act)
                 recovered.append(
                     TimelineItem(
                         activity=label,
@@ -303,68 +427,57 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
                     )
                 )
 
-    # ── Post-pass: derive implicit durations from consecutive "Day N" deadlines ──
-    # When the PDF's deliverable table has only a Timeline/Day-N column (no Duration
-    # column), every recovered row lands with duration="Not specified". Compute each
-    # row's duration as the gap between its Day N and the previous row's Day N,
-    # treating Day 0 as the contract start. The result is deterministic and grounded
-    # (it comes directly from the Day N values extracted from the PDF table).
-    _day_re = re.compile(r"\bDay\s+(\d+)\b", re.IGNORECASE)
+    combined = report.implementation_timeline + recovered
+    if any(item.duration != "Not specified" or item.deadline != "Not specified" for item in combined):
+        combined = [
+            item
+            for item in combined
+            if item.duration != "Not specified" or item.deadline != "Not specified"
+        ]
 
-    def _extract_day(item) -> int | None:
-        m = _day_re.search(item.deadline or "")
-        return int(m.group(1)) if m else None
+    # Prefer authoritative table rows over prose duplicates sharing the same deliverable code.
+    by_code: dict[str, object] = {}
+    no_code_items = []
+    for item in combined:
+        code = _extract_deliverable_code(item.activity) or _extract_deliverable_code(item.evidence)
+        if not code:
+            no_code_items.append(item)
+            continue
+        existing = by_code.get(code)
+        if existing is None:
+            by_code[code] = item
+            continue
+        existing_is_table = "|" in (existing.evidence or "")
+        item_is_table = "|" in (item.evidence or "")
+        if item_is_table and not existing_is_table:
+            by_code[code] = item
+    combined = list(by_code.values()) + no_code_items
 
-    if recovered:
-        # Sort newly recovered rows by Day N so the duration calculation is correct.
-        def _sort_key(item):
-            d = _extract_day(item)
-            return d if d is not None else 9999
+    # Sort chronologically by Day N milestone / deliverable code / source page.
+    indexed = list(enumerate(combined))
+    indexed.sort(
+        key=lambda pair: (
+            _extract_day_number(pair[1].deadline) if _extract_day_number(pair[1].deadline) is not None else 9999,
+            _extract_code_number(pair[1].activity) if _extract_code_number(pair[1].activity) is not None else 9999,
+            pair[1].source_page,
+            pair[0],
+        )
+    )
+    sorted_items = [item for _, item in indexed]
 
-        recovered.sort(key=_sort_key)
-        prev_day = 0
-        for item in recovered:
-            if item.duration == "Not specified":
-                current_day = _extract_day(item)
-                if current_day is not None and current_day > prev_day:
-                    gap = current_day - prev_day
-                    item.duration = f"{gap} day{'s' if gap != 1 else ''}"
-                    prev_day = current_day
-                elif current_day is not None:
-                    # Shouldn't happen in a well-ordered table, but guard anyway.
-                    prev_day = current_day
-            else:
-                # Row already has a duration from the PDF; update baseline.
-                current_day = _extract_day(item)
-                if current_day is not None:
-                    prev_day = current_day
-
-    # Also back-fill any existing (LLM-extracted) timeline rows that have a Day N
-    # deadline but still show "Not specified" duration, using the same approach.
-    # Sort all timeline items that have Day N deadlines and fill gaps sequentially.
-    all_items = report.implementation_timeline + (recovered or [])
-    # Build a combined sorted list of items that have Day N deadlines for the gap pass.
-    day_items = [(item, _extract_day(item)) for item in all_items if _extract_day(item) is not None]
-    if day_items:
-        day_items.sort(key=lambda x: x[1])
-        prev_day = 0
-        for item, day_n in day_items:
-            if item.duration == "Not specified" and day_n > prev_day:
-                gap = day_n - prev_day
-                item.duration = f"{gap} day{'s' if gap != 1 else ''}"
+    # Derive missing durations sequentially from Day N milestones (treating Day 0 as contract start).
+    prev_day = 0
+    for item in sorted_items:
+        day_n = _extract_day_number(item.deadline)
+        if day_n is None:
+            continue
+        if item.duration == "Not specified" and day_n > prev_day:
+            gap = day_n - prev_day
+            item.duration = f"{gap} day{'s' if gap != 1 else ''}"
+        if day_n > prev_day:
             prev_day = day_n
 
-    if recovered:
-        report.implementation_timeline.extend(recovered)
-        if any(
-            item.duration != "Not specified" or item.deadline != "Not specified"
-            for item in report.implementation_timeline
-        ):
-            report.implementation_timeline = [
-                item
-                for item in report.implementation_timeline
-                if item.duration != "Not specified" or item.deadline != "Not specified"
-            ]
+    report.implementation_timeline = sorted_items
     return report
 
 
@@ -586,6 +699,10 @@ def validate_report(
     for section in _NARRATIVE_SECTIONS:
         verified = []
         for fact in getattr(report, section):
+            fact.content = re.sub(r"\s+", " ", fact.content or "").strip()
+            if _is_placeholder_text(fact.content):
+                dropped_facts += 1
+                continue
             matched_page = _find_grounded_page(fact.evidence, fact.source_page, source_map)
             if matched_page is None:
                 dropped_facts += 1
@@ -606,6 +723,12 @@ def validate_report(
 
         item.source_page = matched_page
         page_text = source_map.get(matched_page, "")
+        matched_line = _find_matching_line(item.evidence, page_text)
+        item.activity = _repair_activity_from_table_row(item.activity, matched_line)
+        if _is_non_activity_label(item.activity):
+            dropped_timeline += 1
+            continue
+
         activity_tokens = set(_meaningful_tokens(item.activity))
         evidence_tokens = set(_alnum_tokens(item.evidence)) | set(_alnum_tokens(page_text))
         if activity_tokens and (len(activity_tokens & evidence_tokens) / len(activity_tokens)) < 0.5:
@@ -641,6 +764,12 @@ def validate_report(
             allow_duration_backfill=orig_dur_missing,
             allow_deadline_backfill=orig_dl_missing,
         )
+        if (
+            item.duration != "Not specified"
+            and item.deadline != "Not specified"
+            and normalize(item.deadline) == f"within {normalize(item.duration)}"
+        ):
+            item.deadline = "Not specified"
         verified_timeline.append(item)
 
     if any(
@@ -680,47 +809,66 @@ def deduplicate_report(
     report: ProjectReport,
     semantic_threshold: float | None = None,
 ) -> ProjectReport:
-    """Remove exact and semantically redundant facts and duplicate timeline items."""
+    """Remove exact and semantically redundant facts (within and across list sections) and duplicate timeline items."""
     threshold = (
         semantic_threshold
         if semantic_threshold is not None
         else CONFIG.semantic_dedup_threshold
     )
+    cross_threshold = max(0.88, threshold)
+    prior_list_texts: list[str] = []
 
     for section in _NARRATIVE_SECTIONS:
         items = getattr(report, section)
         if not items:
             continue
 
-        # Pass 1: exact normalized deduplication.
+        # Pass 1: clean leading bullets, drop placeholders, and exact normalized dedup.
         exact_unique = {}
         for item in items:
-            key = normalize(item.content)
+            cleaned = _strip_bullet_prefix(item.content)
+            if _is_placeholder_text(cleaned):
+                continue
+            item.content = cleaned
+            key = normalize(cleaned)
             if key and key not in exact_unique:
                 exact_unique[key] = item
         deduped = list(exact_unique.values())
 
-        # Pass 2: semantic similarity deduplication preserving the first/richer statement.
+        # Pass 2: within-section semantic deduplication preserving the first/richer statement.
         if len(deduped) > 1:
             texts = [item.content for item in deduped]
             sim_matrix, _ = compute_similarity_matrix(texts, texts)
             keep_indices: list[int] = []
             for idx in range(len(deduped)):
-                is_duplicate = any(sim_matrix[idx][kept] >= threshold for kept in keep_indices)
-                if not is_duplicate:
+                if not any(sim_matrix[idx][kept] >= threshold for kept in keep_indices):
                     keep_indices.append(idx)
             deduped = [deduped[idx] for idx in keep_indices]
 
+        # Pass 3: cross-section semantic dedup across bullet list sections.
+        if section != "project_overview" and deduped:
+            if prior_list_texts:
+                cross_sim, _ = compute_similarity_matrix([item.content for item in deduped], prior_list_texts)
+                deduped = [
+                    item
+                    for idx, item in enumerate(deduped)
+                    if not any(score >= cross_threshold for score in cross_sim[idx])
+                ]
+            prior_list_texts.extend(item.content for item in deduped)
+
         setattr(report, section, deduped)
 
-    unique_timeline = {}
+    unique_timeline: dict[tuple[str, str, str], object] = {}
     for item in report.implementation_timeline:
         key = (
-            normalize(item.activity),
+            _strip_deliverable_prefix(item.activity),
             normalize(item.duration),
             normalize(item.deadline),
         )
-        if key not in unique_timeline:
+        existing = unique_timeline.get(key)
+        if existing is None or (
+            not _extract_deliverable_code(existing.activity) and _extract_deliverable_code(item.activity)
+        ):
             unique_timeline[key] = item
     report.implementation_timeline = list(unique_timeline.values())
     return report
@@ -730,10 +878,7 @@ def validate_consolidated_summaries(
     summaries: ConsolidatedSummaries | None,
     verified_report: ProjectReport,
 ) -> dict[str, str]:
-    """Validate Pass 2 synthesized summaries against verified facts to block hallucinated years."""
-    if summaries is None:
-        return {}
-
+    """Validate Pass 2 synthesized summaries against verified facts, blocking placeholders and cross-duplicates."""
     grounded_years: set[str] = set()
     for section in _NARRATIVE_SECTIONS:
         for fact in getattr(verified_report, section):
@@ -745,16 +890,25 @@ def validate_consolidated_summaries(
         return years.issubset(grounded_years)
 
     result: dict[str, str] = {}
-    overview_text = (summaries.project_overview or "").strip()
-    if (
-        overview_text
-        and overview_text != "Not specified in the document."
-        and _safe_text(overview_text)
-        and verified_report.project_overview
-    ):
-        result["project_overview"] = overview_text
+    if verified_report.project_overview:
+        overview_text = _strip_bullet_prefix(summaries.project_overview) if summaries else ""
+        if (
+            overview_text
+            and not _is_placeholder_text(overview_text)
+            and _safe_text(overview_text)
+        ):
+            result["project_overview"] = overview_text
+        else:
+            fallback_ov = [
+                _strip_bullet_prefix(f.content)
+                for f in verified_report.project_overview
+                if not _is_placeholder_text(f.content)
+            ]
+            if fallback_ov:
+                result["project_overview"] = " ".join(fallback_ov[:3])
 
-    seen_across_sections: set[str] = set()
+    seen_across_norm: set[str] = set()
+    seen_across_texts: list[str] = []
     for field in (
         "scope_of_work",
         "project_objectives",
@@ -764,39 +918,55 @@ def validate_consolidated_summaries(
         verified_items = getattr(verified_report, field)
         if not verified_items:
             continue
+
+        raw_lines = list(getattr(summaries, field, [])) if summaries is not None else []
         seen_bullets: set[str] = set()
         bullets: list[str] = []
-        raw_summary_lines = getattr(summaries, field, [])
-        duplicate_hits = 0
 
-        for raw_line in raw_summary_lines:
-            line = (raw_line or "").strip()
-            norm_line = normalize(line)
-            if (
-                not line
-                or norm_line in {"not specified", "not specified.", "not specified in the document.", "none", "n/a"}
-                or not _safe_text(line)
-                or norm_line in seen_bullets
-            ):
-                continue
-            if norm_line in seen_across_sections:
-                duplicate_hits += 1
-                continue
-            seen_bullets.add(norm_line)
-            bullets.append(line)
+        def _accept_candidates(candidates: list[str]) -> None:
+            clean_cands: list[str] = []
+            local_seen: set[str] = set()
+            for raw_line in candidates:
+                line = _strip_bullet_prefix(raw_line)
+                norm_line = normalize(line)
+                if (
+                    not line
+                    or _is_placeholder_text(line)
+                    or not _safe_text(line)
+                    or norm_line in seen_bullets
+                    or norm_line in seen_across_norm
+                    or norm_line in local_seen
+                ):
+                    continue
+                local_seen.add(norm_line)
+                clean_cands.append(line)
 
-        # If the consolidation LLM copy-pasted another section's bullets, fall back to this section's own unique verified facts.
-        if not bullets and duplicate_hits > 0:
-            for fact in verified_items:
-                norm_fact = normalize(fact.content)
-                if norm_fact and norm_fact not in seen_bullets and norm_fact not in seen_across_sections:
-                    seen_bullets.add(norm_fact)
-                    bullets.append(fact.content.strip())
-                    if len(bullets) >= 8:
-                        break
+            if not clean_cands:
+                return
+
+            sim_prior = (
+                compute_similarity_matrix(clean_cands, seen_across_texts)[0]
+                if seen_across_texts
+                else None
+            )
+            for idx, line in enumerate(clean_cands):
+                if sim_prior is not None and any(score >= 0.88 for score in sim_prior[idx]):
+                    continue
+                norm_line = normalize(line)
+                if norm_line in seen_bullets:
+                    continue
+                seen_bullets.add(norm_line)
+                bullets.append(line)
+                if len(bullets) >= 8:
+                    break
+
+        _accept_candidates(raw_lines)
+        if not bullets:
+            _accept_candidates([fact.content for fact in verified_items])
 
         if bullets:
-            seen_across_sections.update(seen_bullets)
+            seen_across_norm.update(seen_bullets)
+            seen_across_texts.extend(bullets)
             result[field] = "\n".join(bullets)
 
     return result

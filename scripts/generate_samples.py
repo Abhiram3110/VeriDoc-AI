@@ -62,6 +62,27 @@ def _add_table_on_page(
     page.draw_rect(pymupdf.Rect(x, y, x + total_w, y + len(rows) * row_height), color=(0.15, 0.25, 0.4), width=1.0)
 
 
+def _load_font(size: int):
+    """Load a crisp TrueType font across macOS, Linux/WSL, and Windows with scalable fallback."""
+    candidates = (
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+    )
+    for font_path in candidates:
+        if Path(font_path).exists():
+            try:
+                return ImageFont.truetype(font_path, size)
+            except Exception:
+                continue
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
 def _render_scanned_image_page(
     doc: pymupdf.Document,
     lines: list[str],
@@ -72,14 +93,9 @@ def _render_scanned_image_page(
     img = Image.new("RGB", (width, height), color=(248, 247, 244))
     draw = ImageDraw.Draw(img)
 
-    try:
-        font_title = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 44)
-        font_heading = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 34)
-        font_body = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 26)
-    except Exception:
-        font_title = ImageFont.load_default()
-        font_heading = font_title
-        font_body = font_title
+    font_title = _load_font(44)
+    font_heading = _load_font(34)
+    font_body = _load_font(26)
 
     y = 120
     for line in lines:

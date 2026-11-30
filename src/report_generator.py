@@ -61,26 +61,54 @@ def _add_body_paragraph(doc: Document, text: str, bullet: bool = False) -> None:
     _style_run(run, size_pt=11, bold=False, color=_DARK_TEXT)
 
 
+_PLACEHOLDER_VALUES = {
+    "",
+    "not specified",
+    "not specified.",
+    "not specified in the document",
+    "not specified in the document.",
+    "none",
+    "none specified",
+    "n/a",
+    "na",
+    "not applicable",
+    "not available",
+    "not mentioned",
+}
+
+
+def _clean_narrative_line(text: str) -> str:
+    """Strip redundant bullet prefixes and filter placeholder strings."""
+    cleaned = (text or "").strip().lstrip("-*•").strip()
+    if cleaned.casefold() in _PLACEHOLDER_VALUES:
+        return ""
+    return cleaned
+
+
 def _render_narrative_section(doc: Document, report: ProjectReport, title: str, field: str) -> None:
     """Render a narrative section using consolidated summaries when available or verified facts."""
     _add_section_heading(doc, title)
 
     summary_text = report.section_summaries.get(field, "").strip()
     if summary_text:
-        lines = [line.strip() for line in summary_text.splitlines() if line.strip()]
+        lines = [c for line in summary_text.splitlines() if (c := _clean_narrative_line(line))]
+        if not lines:
+            _add_body_paragraph(doc, "Not specified in the document.")
+            return
         use_bullets = field != "project_overview" and len(lines) > 1
         for line in lines:
             _add_body_paragraph(doc, line, bullet=use_bullets)
         return
 
     facts = getattr(report, field)
-    if not facts:
+    clean_facts = [c for fact in facts if (c := _clean_narrative_line(fact.content))]
+    if not clean_facts:
         _add_body_paragraph(doc, "Not specified in the document.")
         return
 
-    use_bullets = field != "project_overview" and len(facts) > 1
-    for fact in facts:
-        _add_body_paragraph(doc, fact.content, bullet=use_bullets)
+    use_bullets = field != "project_overview" and len(clean_facts) > 1
+    for content in clean_facts:
+        _add_body_paragraph(doc, content, bullet=use_bullets)
 
 
 def generate_report(report: ProjectReport) -> BytesIO:

@@ -144,9 +144,8 @@ def _deskew_image(gray: np.ndarray) -> np.ndarray:
 
 
 def preprocess_image_otsu(gray: np.ndarray) -> np.ndarray:
-    """Apply median denoising, deskewing, and Otsu thresholding for clean scans."""
-    denoised = cv2.medianBlur(gray, 3)
-    deskewed = _deskew_image(denoised)
+    """Apply light deskewing and Otsu thresholding without blurring thin glyph strokes."""
+    deskewed = _deskew_image(gray)
     return cv2.threshold(deskewed, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
 
 
@@ -318,7 +317,10 @@ def extract_pdf(
             page_warnings: list[str] = []
             ocr_confidence: float | None = None
 
-            if corrupted or len(direct_text) < min_chars:
+            if not direct_text and not page.get_images(full=False) and not page.get_drawings():
+                final_text = ""
+                method = "Blank Page"
+            elif corrupted or len(direct_text) < min_chars:
                 if corrupted and direct_text:
                     page_warnings.append("Corrupted PDF text layer detected; switched to OCR.")
                 ocr_text, ocr_confidence, ocr_warnings = _ocr_page_with_retry(

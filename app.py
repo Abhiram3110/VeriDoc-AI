@@ -31,13 +31,24 @@ _NARRATIVE_LABELS = [
 
 def _default_section_text(report: ProjectReport, field: str) -> str:
     """Resolve initial editable text for a report section."""
+    placeholders = {"", "not specified", "not specified.", "none", "n/a", "not applicable", "not specified in the document."}
     summary = report.section_summaries.get(field, "").strip()
     if summary:
-        return summary
-    facts = getattr(report, field)
+        lines = [
+            line.strip().lstrip("-*•").strip()
+            for line in summary.splitlines()
+            if line.strip().lstrip("-*•").strip().casefold() not in placeholders
+        ]
+        if lines:
+            return "\n".join(lines)
+    facts = [
+        fact.content.strip().lstrip("-*•").strip()
+        for fact in getattr(report, field)
+        if fact.content.strip().lstrip("-*•").strip().casefold() not in placeholders
+    ]
     if not facts:
         return "Not specified in the document."
-    return "\n".join(fact.content for fact in facts)
+    return "\n".join(facts)
 
 
 def _render_sidebar() -> AppConfig:

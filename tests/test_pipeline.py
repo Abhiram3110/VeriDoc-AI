@@ -596,3 +596,116 @@ def test_multipage_deliverable_table_backfill_and_recovery():
     assert "D-06: Security and Access Control" in by_act
     assert by_act["D-06: Security and Access Control"].deadline == "Day 22"
     assert "Security and Access Control" not in by_act
+
+
+def test_temporal_activity_labels_repaired_or_dropped_and_ordered():
+    """Temporal-only activities like 'Day 21' are repaired from table rows or dropped, never shown as Day N."""
+    pages = [
+        {
+            "page_number": 1,
+            "text": "[TABLE]\n| Contract Duration: | 28 Calendar days |\n| Expected Start Date: | 1 December 2026 |\n[/TABLE]",
+        },
+        {
+            "page_number": 8,
+            "text": (
+                "[TABLE]\n"
+                "| Deliverable ID | Deliverable | Description | Timeline |\n"
+                "| D-01 | Inception and Interface Agreement | Workplan | Day 3 |\n"
+                "| D-02 | Architecture and Schema Design | Models | Day 5 |\n"
+                "[/TABLE]"
+            ),
+        },
+        {
+            "page_number": 9,
+            "text": (
+                "[TABLE]\n"
+                "| D-05 | BI Dashboards and Reports | Starter dashboards | Day 21 |\n"
+                "| D-06 | Security and Access Control | RBAC & encryption | Day 22 |\n"
+                "[/TABLE]"
+            ),
+        },
+    ]
+    report = ProjectReport(
+        project_name="Not specified",
+        project_objectives=[
+            ExtractedFact(content="Not specified", source_page=1, evidence="Contract Duration"),
+            ExtractedFact(content="Deliver standardized BI dashboards.", source_page=9, evidence="BI Dashboards"),
+        ],
+        implementation_timeline=[
+            TimelineItem(
+                activity="Day 3",
+                duration="28 Calendar days",
+                deadline="Not specified",
+                source_page=1,
+                evidence="| Contract Duration: | 28 Calendar days |",
+            ),
+            TimelineItem(
+                activity="Day 21",
+                duration="Not specified",
+                deadline="Day 21",
+                source_page=9,
+                evidence="| D-05 | BI Dashboards and Reports | Starter dashboards | Day 21 |",
+            ),
+        ],
+    )
+    validated = validate_report(report, pages)
+    validated = recover_missing_schedule_rows(validated, pages)
+    validated = deduplicate_report(validated)
+
+    activities = [item.activity for item in validated.implementation_timeline]
+    assert activities == [
+        "D-01: Inception and Interface Agreement",
+        "D-02: Architecture and Schema Design",
+        "D-05: BI Dashboards and Reports",
+        "D-06: Security and Access Control",
+    ]
+    assert [item.duration for item in validated.implementation_timeline] == ["3 days", "2 days", "16 days", "1 day"]
+    assert all(fact.content != "Not specified" for fact in validated.project_objectives)
+
+    # Verify fallback when consolidate_report returns None strips placeholders & caps bullets.
+    fallback_summaries = validate_consolidated_summaries(None, validated)
+    assert fallback_summaries["project_objectives"] == "Deliver standardized BI dashboards."
+
+
+def test_cross_section_semantic_dedup_and_docx_clean_bullets():
+    """Near-duplicate bullets across sections and placeholder lines are removed before .docx export."""
+    report = ProjectReport(
+        project_name="Health Data Warehouse",
+        scope_of_work=[
+            ExtractedFact(
+                content="Export approved reports in PDF, Excel, CSV and JSON.",
+                source_page=5,
+                evidence="Export approved reports",
+            )
+        ],
+        proposed_methodology=[
+            ExtractedFact(
+                content="Export approved reports in PDF, Excel, CSV and JSON.",
+                source_page=6,
+                evidence="Export approved reports",
+            ),
+            ExtractedFact(
+                content="- Use containerized microservices and RESTful JSON APIs.",
+                source_page=7,
+                evidence="containerized",
+            ),
+            ExtractedFact(
+                content="- Not specified",
+                source_page=7,
+                evidence="Not specified",
+            ),
+        ],
+    )
+    deduped = deduplicate_report(report)
+    assert len(deduped.proposed_methodology) == 1
+    assert deduped.proposed_methodology[0].content == "Use containerized microservices and RESTful JSON APIs."
+
+    docx_stream = generate_report(deduped)
+    from docx import Document
+
+    doc = Document(docx_stream)
+    texts = [p.text for p in doc.paragraphs]
+    assert "Not specified" not in texts
+    assert "- Not specified" not in texts
+    assert "Use containerized microservices and RESTful JSON APIs." in texts
+
