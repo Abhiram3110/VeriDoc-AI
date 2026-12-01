@@ -957,3 +957,45 @@ def test_browser_studio_generates_pngs_and_enriches_docx(tmp_path):
     doc = Document(res.word_file)
     drawings = [el for el in doc.element.body.findall(".//" + qn("w:drawing"))]
     assert len(drawings) == 2
+
+
+def test_d01_with_leaked_contract_duration_replaced_by_table_and_sorted_first():
+    """Regression: D-01 with LLM-leaked '28 calendar days' and missing deadline must recover Day 3 and sort first."""
+    pages = [
+        {
+            "page_number": 8,
+            "text": (
+                "The assignment shall be completed within 28 calendar days of contract commencement.\n"
+                "[TABLE]\n"
+                "| Deliverable ID | Deliverable | Description | Timeline |\n"
+                "| D-01 | Inception and Interface Agreement | Approved 28-day workplan | Day 3 |\n"
+                "| D-02 | Architecture and Schema Design | Design & models | Day 5 |\n"
+                "| D-03 | Configured Warehouse Environments | DEV/TEST schemas | Day 10 |\n"
+                "[/TABLE]"
+            ),
+        }
+    ]
+    report = ProjectReport(
+        project_name="Health Data Warehouse",
+        implementation_timeline=[
+            TimelineItem(
+                activity="D-01: Inception and Interface Agreement",
+                duration="28 calendar days",
+                deadline="Not specified",
+                source_page=8,
+                evidence="completed within 28 calendar days of contract commencement.",
+            ),
+        ],
+    )
+    validated = validate_report(report, pages)
+    recovered = recover_missing_schedule_rows(validated, pages)
+    deduped = deduplicate_report(recovered)
+
+    items = deduped.implementation_timeline
+    assert [i.activity for i in items] == [
+        "D-01: Inception and Interface Agreement",
+        "D-02: Architecture and Schema Design",
+        "D-03: Configured Warehouse Environments",
+    ]
+    assert [i.duration for i in items] == ["3 days", "2 days", "5 days"]
+    assert [i.deadline for i in items] == ["Day 3", "Day 5", "Day 10"]

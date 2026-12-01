@@ -332,6 +332,29 @@ def _extract_code_number(activity: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _timeline_item_authority(item) -> tuple[int, int, int, int, int]:
+    """Rank timeline item quality so authoritative table rows with explicit milestones beat prose fragments."""
+    is_table = 1 if "|" in (getattr(item, "evidence", "") or "") else 0
+    has_milestone = (
+        1
+        if (
+            _extract_day_number(getattr(item, "deadline", "")) is not None
+            or _extract_month_number(getattr(item, "deadline", "")) is not None
+        )
+        else 0
+    )
+    has_deadline = 1 if getattr(item, "deadline", "Not specified") != "Not specified" else 0
+    has_code = 1 if _extract_deliverable_code(getattr(item, "activity", "")) else 0
+    has_duration = 1 if getattr(item, "duration", "Not specified") != "Not specified" else 0
+    return (is_table, has_milestone, has_deadline, has_code, has_duration)
+
+
+def _extract_unit_magnitude(duration: str, unit_pattern: str) -> int | None:
+    """Extract integer magnitude for a given unit (e.g. '28 calendar days' -> 28)."""
+    match = re.search(rf"\b(\d+)\s*(?:calendar\s+)?(?:{unit_pattern})\b", duration or "", re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
 def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> ProjectReport:
     """Recover explicit deliverable/timeline table rows (including continuations) missed by the LLM.
 
@@ -344,18 +367,8 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
     """
     from src.schemas import TimelineItem
 
-    dated_items = [
-        item
-        for item in report.implementation_timeline
-        if not _is_non_activity_label(item.activity)
-        and (item.duration != "Not specified" or item.deadline != "Not specified")
-    ]
-    existing_titles = {_strip_deliverable_prefix(item.activity) for item in dated_items}
-    existing_codes = {
-        code
-        for item in dated_items
-        if (code := _extract_deliverable_code(item.activity) or _extract_deliverable_code(item.evidence))
-    }
+    seen_table_codes: set[str] = set()
+    seen_table_titles: set[str] = set()
     recovered: list[TimelineItem] = []
     in_schedule_table = False
 
@@ -432,15 +445,9 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
                 row_code = row[0].strip().casefold() if re.match(r"^[A-Z]{1,3}-\d+$", row[0].strip(), re.IGNORECASE) else ""
                 if not activity or _is_non_activity_label(activity):
                     continue
-                if row_code and row_code in existing_codes:
+                if row_code and row_code in seen_table_codes:
                     continue
-                if norm_act in existing_titles:
-                    continue
-                if any(
-                    (norm_act in title or title in norm_act)
-                    for title in existing_titles
-                    if len(title) >= 6
-                ):
+                if norm_act in seen_table_titles:
                     continue
 
                 row_evidence = "| " + " | ".join(row) + " |"
@@ -480,8 +487,9 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
 
                 label = f"{row[0].strip()}: {activity}" if row_code and act_idx != 0 else activity
                 if row_code:
-                    existing_codes.add(row_code)
-                existing_titles.add(norm_act)
+                    seen_table_codes.add(row_code)
+                if norm_act:
+                    seen_table_titles.add(norm_act)
                 recovered.append(
                     TimelineItem(
                         activity=label,
@@ -500,7 +508,8 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
             if item.duration != "Not specified" or item.deadline != "Not specified"
         ]
 
-    # Prefer authoritative table rows over prose duplicates sharing the same deliverable code.
+    # Merge duplicates by deliverable code first, then normalized title, always keeping the
+    # highest-authority entry (table row with explicit milestone > prose / partial LLM output).
     by_code: dict[str, object] = {}
     no_code_items = []
     for item in combined:
@@ -509,57 +518,88 @@ def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> P
             no_code_items.append(item)
             continue
         existing = by_code.get(code)
-        if existing is None:
+        if existing is None or _timeline_item_authority(item) > _timeline_item_authority(existing):
             by_code[code] = item
-            continue
-        existing_is_table = "|" in (existing.evidence or "")
-        item_is_table = "|" in (item.evidence or "")
-        if item_is_table and not existing_is_table:
-            by_code[code] = item
-    combined = list(by_code.values()) + no_code_items
 
-    # Sort chronologically: Month N milestones first (if present), else Day N, then code, then page.
+    coded_titles = {_strip_deliverable_prefix(it.activity) for it in by_code.values() if it.activity}
+    merged_no_code: dict[str, object] = {}
+    for item in no_code_items:
+        norm_t = _strip_deliverable_prefix(item.activity)
+        if norm_t and any(
+            norm_t == ct or (len(norm_t) >= 6 and len(ct) >= 6 and (norm_t in ct or ct in norm_t))
+            for ct in coded_titles
+        ):
+            continue
+        existing = merged_no_code.get(norm_t)
+        if existing is None or _timeline_item_authority(item) > _timeline_item_authority(existing):
+            merged_no_code[norm_t] = item
+
+    combined = list(by_code.values()) + list(merged_no_code.values())
+
+    # Sort chronologically: Month N milestones first (if present), else Day N, anchoring coded
+    # items lacking a milestone cleanly by code sequence so e.g. D-01 never drops to the end.
     has_month_milestones = any(_extract_month_number(item.deadline) is not None for item in combined)
 
+    def _raw_milestone(it) -> int | None:
+        return _extract_month_number(it.deadline) if has_month_milestones else _extract_day_number(it.deadline)
+
+    anchors = sorted(
+        (c, m)
+        for it in combined
+        if (c := _extract_code_number(it.activity)) is not None and (m := _raw_milestone(it)) is not None
+    )
+
+    def _effective_milestone(it) -> float:
+        m = _raw_milestone(it)
+        if m is not None:
+            return float(m)
+        code_n = _extract_code_number(it.activity)
+        if code_n is not None and anchors:
+            for a_code, a_m in anchors:
+                if code_n < a_code:
+                    return max(0.0, float(a_m) - 0.5 + (code_n * 0.01))
+            last_code, last_m = anchors[-1]
+            return float(last_m) + 0.5 + ((code_n - last_code) * 0.01)
+        return 9999.0
+
     def _sort_key(pair):
-        _, item = pair
-        if has_month_milestones:
-            month_n = _extract_month_number(item.deadline)
-            return (
-                month_n if month_n is not None else 9999,
-                _extract_code_number(item.activity) if _extract_code_number(item.activity) is not None else 9999,
-                item.source_page,
-                pair[0],
-            )
+        idx_orig, item = pair
         return (
-            _extract_day_number(item.deadline) if _extract_day_number(item.deadline) is not None else 9999,
+            _effective_milestone(item),
             _extract_code_number(item.activity) if _extract_code_number(item.activity) is not None else 9999,
             item.source_page,
-            pair[0],
+            idx_orig,
         )
 
     indexed = list(enumerate(combined))
     indexed.sort(key=_sort_key)
     sorted_items = [item for _, item in indexed]
 
-    # Derive missing durations sequentially from Day N milestones (treating Day 0 as contract start).
+    # Guard against impossible contract-wide duration leaks (e.g. '28 calendar days' on 'Day 3')
+    # and derive missing durations sequentially from Day N milestones (Day 0 = contract start).
     prev_day = 0
     for item in sorted_items:
         day_n = _extract_day_number(item.deadline)
         if day_n is None:
             continue
+        dur_days = _extract_unit_magnitude(item.duration, r"day|days")
+        if dur_days is not None and dur_days > day_n:
+            item.duration = "Not specified"
         if item.duration == "Not specified" and day_n > prev_day:
             gap = day_n - prev_day
             item.duration = f"{gap} day{'s' if gap != 1 else ''}"
         if day_n > prev_day:
             prev_day = day_n
 
-    # Derive missing durations sequentially from Month N milestones (treating Month 0 as inception).
+    # Same impossibility guard and sequential gap derivation for Month N milestones.
     prev_month = 0
     for item in sorted_items:
         month_n = _extract_month_number(item.deadline)
         if month_n is None:
             continue
+        dur_months = _extract_unit_magnitude(item.duration, r"month|months")
+        if dur_months is not None and dur_months > month_n:
+            item.duration = "Not specified"
         if item.duration == "Not specified" and month_n > prev_month:
             gap = month_n - prev_month
             item.duration = f"{gap} month{'s' if gap != 1 else ''}"
